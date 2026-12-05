@@ -25,7 +25,7 @@ import {
   sanitizeFilenamePart,
 } from '../utils/exportCsv.js'
 
-const STUDENT_STANDARDS = STANDARDS.slice(STANDARDS.indexOf('6th'))
+const STUDENT_STANDARDS = STANDARDS
 const STUDENT_SELECT_FIELDS =
   'id, name, standard, father_name, mobile_number, additional_mobile_number, is_active, created_at'
 
@@ -54,7 +54,7 @@ function validateStudentForm(form) {
   const errors = {}
   if (!form.name.trim()) errors.name = 'Student name is required.'
   if (!STUDENT_STANDARDS.includes(form.standard)) {
-    errors.standard = 'Choose a standard from 6th to 12th.'
+    errors.standard = 'Choose a standard from 1st to 12th.'
   }
   if (!form.fatherName.trim()) errors.fatherName = 'Father name is required.'
   if (!/^\d{10}$/.test(form.mobileNumber)) {
@@ -252,7 +252,7 @@ function StudentsFeesPage() {
   const [editingStudent, setEditingStudent] = useState(null)
   const [studentForm, setStudentForm] = useState({
     name: '',
-    standard: STUDENT_STANDARDS[0],
+    standard: '1st',
     fatherName: '',
     mobileNumber: '',
     additionalMobileNumber: '',
@@ -577,7 +577,7 @@ function StudentsFeesPage() {
       name: student?.name ?? '',
       standard: STUDENT_STANDARDS.includes(student?.standard)
         ? student.standard
-        : STUDENT_STANDARDS[0],
+        : '1st',
       fatherName: student?.father_name ?? '',
       mobileNumber: student?.mobile_number ?? '',
       additionalMobileNumber: student?.additional_mobile_number ?? '',
