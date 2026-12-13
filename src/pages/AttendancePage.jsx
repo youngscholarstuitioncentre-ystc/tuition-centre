@@ -43,8 +43,27 @@ import {
 } from '../utils/exportCsv.js'
 
 const WEEKDAY_INITIALS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-const NATURAL_STANDARDS = [...STANDARDS].reverse()
 const WHATSAPP_STORAGE_KEY = 'ystc_whatsapp_number'
+
+function getStandardRank(standard) {
+  const index = STANDARDS.indexOf(standard)
+  return index === -1 ? STANDARDS.length : index
+}
+
+function compareStudentsByStandardAndName(firstStudent, secondStudent) {
+  const standardDiff =
+    getStandardRank(firstStudent.standard) - getStandardRank(secondStudent.standard)
+  if (standardDiff !== 0) return standardDiff
+
+  const nameDiff = String(firstStudent.name ?? '').localeCompare(
+    String(secondStudent.name ?? ''),
+    undefined,
+    { sensitivity: 'base' },
+  )
+  if (nameDiff !== 0) return nameDiff
+
+  return String(firstStudent.id ?? '').localeCompare(String(secondStudent.id ?? ''))
+}
 const BULK_ACTION_LABELS = {
   P: 'Mark All Present',
   S: 'Mark All Sunday',
@@ -370,13 +389,15 @@ function AttendancePage() {
 
   const filteredStudents = useMemo(() => {
     const normalizedSearch = searchText.trim().toLocaleLowerCase()
-    return students.filter((student) => {
-      const matchesStandard =
-        selectedStandards.length === 0 || selectedStandards.includes(student.standard)
-      const matchesName =
-        !normalizedSearch || student.name.toLocaleLowerCase().includes(normalizedSearch)
-      return matchesStandard && matchesName
-    })
+    return students
+      .filter((student) => {
+        const matchesStandard =
+          selectedStandards.length === 0 || selectedStandards.includes(student.standard)
+        const matchesName =
+          !normalizedSearch || student.name.toLocaleLowerCase().includes(normalizedSearch)
+        return matchesStandard && matchesName
+      })
+      .sort(compareStudentsByStandardAndName)
   }, [students, selectedStandards, searchText])
 
   const reportStudents = useMemo(
@@ -487,7 +508,7 @@ function AttendancePage() {
   const whatsappReportStandards = useMemo(
     () => {
       const activeStandards = new Set(students.map((student) => student.standard))
-      return NATURAL_STANDARDS.filter(
+      return STANDARDS.filter(
         (standard) =>
           activeStandards.has(standard) &&
           (whatsappStandards.length === 0 || whatsappStandards.includes(standard)),
@@ -940,7 +961,9 @@ function AttendancePage() {
       '',
     ]
     const standardLabel = selectedStandards.length
-      ? selectedStandards.join('_')
+      ? [...selectedStandards]
+          .sort((first, second) => getStandardRank(first) - getStandardRank(second))
+          .join('_')
       : 'All_Standards'
 
     const filename =
@@ -1188,8 +1211,7 @@ function AttendancePage() {
                   ? `Selected: ${[...selectedStandards]
                       .sort(
                         (first, second) =>
-                          NATURAL_STANDARDS.indexOf(first) -
-                          NATURAL_STANDARDS.indexOf(second),
+                          getStandardRank(first) - getStandardRank(second),
                       )
                       .join(', ')}`
                   : 'All Classes'}
@@ -1205,7 +1227,7 @@ function AttendancePage() {
               )}
             </div>
             <div className="flex w-full min-w-0 max-w-full flex-wrap gap-1.5 pb-1 sm:gap-2">
-              {['All', ...NATURAL_STANDARDS].map((standard) => (
+              {['All', ...STANDARDS].map((standard) => (
                 <button
                   key={standard}
                   type="button"
@@ -1853,7 +1875,7 @@ function AttendancePage() {
               <div>
                 <p className="mb-2 text-sm font-semibold text-slate-700">Classes</p>
                 <div className="flex w-full min-w-0 flex-wrap gap-1.5 sm:gap-2">
-                  {['All', ...NATURAL_STANDARDS].map((standard) => {
+                  {['All', ...STANDARDS].map((standard) => {
                     const isSelected =
                       standard === 'All'
                         ? whatsappStandards.length === 0
