@@ -29,8 +29,11 @@ import { STANDARDS } from '../constants/standards.js'
 import { useToast } from '../context/ToastContext.jsx'
 import { useAuth } from '../context/useAuth.js'
 import { supabase } from '../lib/supabase.js'
+import { fetchAllRows, getErrorMessage } from '../lib/supabaseHelpers.js'
 import {
+  formatMonthLabel,
   isDriveSyncConfigured,
+  normalizeAttendanceSession,
   syncBothSessionsAttendanceToDrive,
 } from '../utils/driveSync.js'
 import {
@@ -75,6 +78,46 @@ function formatReportDate(date) {
 
 function createAttendanceKey(studentId, date, session) {
   return `${studentId}:${date}:${session}`
+}
+
+function formatAttendanceSaveError(error, fallbackMessage) {
+  const message = getErrorMessage(error, fallbackMessage)
+  const code = error && typeof error === 'object' ? error.code : ''
+  if (
+    code === '42P10' ||
+    code === '23505' ||
+    /unique|on conflict|attendance_student_id_attendance_date_key/i.test(message)
+  ) {
+    return `Database constraint error (${code || 'unique'}): ${message}. Ensure public.attendance drops any unique(student_id, attendance_date) constraint and has UNIQUE (student_id, attendance_date, session).`
+  }
+  return message
+}
+
+async function fetchActiveStudentsFromSupabase() {
+  return fetchAllRows((from, to) =>
+    supabase
+      .from('students')
+      .select('id, name, standard, is_active')
+      .eq('is_active', true)
+      .order('name', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
+}
+
+async function fetchMonthlyAttendanceFromSupabase(monthStart, monthEnd) {
+  return fetchAllRows((from, to) =>
+    supabase
+      .from('attendance')
+      .select('id, student_id, attendance_date, session, status')
+      .gte('attendance_date', monthStart)
+      .lte('attendance_date', monthEnd)
+      .order('attendance_date', { ascending: true })
+      .order('student_id', { ascending: true })
+      .order('session', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
 }
 
 function summarizeAttendanceForStudents(students, attendance, date, session) {
@@ -241,6 +284,7 @@ function AttendancePage() {
   const daysInMonth = useMemo(() => getDaysInMonth(monthYear), [monthYear])
   const monthStart = `${monthYear}-01`
   const monthEnd = getMonthDate(monthYear, daysInMonth)
+  const monthLabel = formatMonthLabel(monthYear)
   const today = getToday()
 
   useEffect(() => {
@@ -287,38 +331,31 @@ function AttendancePage() {
       }
 
       try {
-        const [studentResult, attendanceResult] = await Promise.all([
-          supabase
-            .from('students')
-            .select('id, name, standard, is_active')
-            .eq('is_active', true)
-            .order('name', { ascending: true }),
-          supabase
-            .from('attendance')
-            .select('student_id, attendance_date, session, status')
-            .gte('attendance_date', monthStart)
-            .lte('attendance_date', monthEnd),
+        const [loadedStudents, attendanceRows] = await Promise.all([
+          fetchActiveStudentsFromSupabase(),
+          fetchMonthlyAttendanceFromSupabase(monthStart, monthEnd),
         ])
 
         if (!isCurrent) return
-        if (studentResult.error) throw studentResult.error
-        if (attendanceResult.error) throw attendanceResult.error
 
         const nextAttendance = {}
-        for (const record of attendanceResult.data ?? []) {
+        for (const record of attendanceRows) {
+          const dateKey = String(record.attendance_date ?? '').slice(0, 10)
+          const sessionKey = normalizeAttendanceSession(record.session)
+          if (!dateKey || !sessionKey) continue
           nextAttendance[
-            createAttendanceKey(record.student_id, record.attendance_date, record.session)
+            createAttendanceKey(record.student_id, dateKey, sessionKey)
           ] = record.status
         }
 
-        setStudents(studentResult.data ?? [])
+        setStudents(loadedStudents)
         setAttendance(nextAttendance)
       } catch (error) {
         if (!isCurrent) return
         setStudents([])
         setAttendance({})
         setErrorMessage(
-          error instanceof Error ? error.message : 'Unable to load monthly attendance.',
+          getErrorMessage(error, 'Unable to load monthly attendance.'),
         )
       } finally {
         if (isCurrent) setLoading(false)
@@ -497,7 +534,7 @@ function AttendancePage() {
   }
 
   const showExactError = (error, fallbackMessage) => {
-    const message = error instanceof Error ? error.message : fallbackMessage
+    const message = getErrorMessage(error, fallbackMessage)
     setErrorMessage(message)
     toast.error(message)
   }
@@ -509,11 +546,15 @@ function AttendancePage() {
   const saveCellStatus = async (studentId, date, nextStatus, session = selectedSession) => {
     if (!canEdit || bulkSavingRef.current) return
     if (!supabase) {
-      setErrorMessage('Supabase is not configured. Check your .env file.')
+      const message = 'Supabase is not configured. Check your .env file.'
+      setErrorMessage(message)
+      toast.error(message)
       return
     }
     if (!user?.id) {
-      setErrorMessage('Your session has expired. Please sign in again.')
+      const message = 'Your session has expired. Please sign in again.'
+      setErrorMessage(message)
+      toast.error(message)
       return
     }
 
@@ -535,7 +576,7 @@ function AttendancePage() {
 
     try {
       if (nextStatus) {
-        const { error } = await supabase
+        const { data, error } = await supabase
           .from('attendance')
           .upsert(
             {
@@ -547,24 +588,43 @@ function AttendancePage() {
             },
             { onConflict: 'student_id,attendance_date,session' },
           )
+          .select('student_id, attendance_date, session, status')
+          .single()
         if (error) throw error
+        if (!data) throw new Error('Attendance mark was not confirmed by the database.')
+
+        const savedKey = createAttendanceKey(
+          data.student_id,
+          String(data.attendance_date).slice(0, 10),
+          normalizeAttendanceSession(data.session) || session,
+        )
+        setAttendance((currentAttendance) => ({
+          ...currentAttendance,
+          [savedKey]: data.status,
+        }))
       } else {
         const { error } = await supabase
           .from('attendance')
           .delete()
           .eq('student_id', studentId)
           .eq('attendance_date', date)
-          .eq('session', session)
+          .ilike('session', session)
         if (error) throw error
       }
     } catch (error) {
+      console.error('[Attendance Save Error]', error)
       setAttendance((currentAttendance) => {
         const revertedAttendance = { ...currentAttendance }
         if (previousStatus) revertedAttendance[key] = previousStatus
         else delete revertedAttendance[key]
         return revertedAttendance
       })
-      showExactError(error, 'Unable to save this attendance mark.')
+      const formattedMessage = formatAttendanceSaveError(
+        error,
+        'Unable to save this attendance mark.',
+      )
+      setErrorMessage(formattedMessage)
+      toast.error(formattedMessage)
     } finally {
       pendingCellsRef.current.delete(key)
       updatePendingCellSet()
@@ -640,12 +700,16 @@ function AttendancePage() {
   const openBulkActionConfirm = () => {
     if (!canEdit || !supabase || bulkSavingRef.current) return
     if (!user?.id) {
-      setErrorMessage('Your session has expired. Please sign in again.')
+      const message = 'Your session has expired. Please sign in again.'
+      setErrorMessage(message)
+      toast.error(message)
       return
     }
     if (filteredStudents.length === 0) return
     if (pendingCellsRef.current.size > 0) {
-      setErrorMessage('Wait for the current attendance save to finish, then try again.')
+      const message = 'Wait for the current attendance save to finish, then try again.'
+      setErrorMessage(message)
+      toast.info(message)
       return
     }
 
@@ -693,23 +757,41 @@ function AttendancePage() {
 
     try {
       if (nextStatus) {
-        const { error } = await supabase
+        const { data, error } = await supabase
           .from('attendance')
           .upsert(rows, { onConflict: 'student_id,attendance_date,session' })
+          .select('student_id, attendance_date, session, status')
         if (error) throw error
+        if (!Array.isArray(data) || data.length !== rows.length) {
+          throw new Error('Some attendance records were not confirmed by the database.')
+        }
+
+        setAttendance((currentAttendance) => {
+          const confirmedAttendance = { ...currentAttendance }
+          for (const record of data) {
+            const key = createAttendanceKey(
+              record.student_id,
+              String(record.attendance_date).slice(0, 10),
+              normalizeAttendanceSession(record.session) || session,
+            )
+            confirmedAttendance[key] = record.status
+          }
+          return confirmedAttendance
+        })
       } else {
         const { error } = await supabase
           .from('attendance')
           .delete()
           .in('student_id', rows.map((row) => row.student_id))
           .eq('attendance_date', selectedDate)
-          .eq('session', session)
+          .ilike('session', session)
         if (error) throw error
       }
       toast.success(
         `${actionLabel} for ${filteredStudents.length} students in the ${session} session on ${dateLabel}.`,
       )
     } catch (error) {
+      console.error('[Attendance Bulk Save Error]', error)
       setAttendance((currentAttendance) => {
         const revertedAttendance = { ...currentAttendance }
         for (const [key, status] of Object.entries(previousStatuses)) {
@@ -718,7 +800,12 @@ function AttendancePage() {
         }
         return revertedAttendance
       })
-      showExactError(error, `Unable to ${actionLabel.toLocaleLowerCase()}.`)
+      const formattedMessage = formatAttendanceSaveError(
+        error,
+        `Unable to ${actionLabel.toLocaleLowerCase()}.`,
+      )
+      setErrorMessage(formattedMessage)
+      toast.error(formattedMessage)
     } finally {
       for (const row of rows) {
         pendingCellsRef.current.delete(
@@ -919,38 +1006,38 @@ function AttendancePage() {
         throw new Error('Supabase is not configured. Check your .env file.')
       }
 
-      const [studentResult, attendanceResult] = await Promise.all([
-        supabase
-          .from('students')
-          .select('id, name, standard, is_active')
-          .eq('is_active', true)
-          .order('name', { ascending: true }),
-        supabase
-          .from('attendance')
-          .select('student_id, attendance_date, session, status')
-          .gte('attendance_date', monthStart)
-          .lte('attendance_date', monthEnd),
+      const targetMonthYear = monthYear
+      const targetMonthLabel = formatMonthLabel(targetMonthYear)
+      const targetDaysInMonth = getDaysInMonth(targetMonthYear)
+      const targetMonthStart = `${targetMonthYear}-01`
+      const targetMonthEnd = getMonthDate(targetMonthYear, targetDaysInMonth)
+
+      const [allActiveStudents, allAttendanceRecords] = await Promise.all([
+        fetchActiveStudentsFromSupabase(),
+        fetchMonthlyAttendanceFromSupabase(targetMonthStart, targetMonthEnd),
       ])
-      if (studentResult.error) throw studentResult.error
-      if (attendanceResult.error) throw attendanceResult.error
 
       const result = await syncBothSessionsAttendanceToDrive({
-        year: Number(monthYear.slice(0, 4)),
-        monthLabel,
-        daysInMonth,
-        students: studentResult.data ?? [],
-        attendanceRecords: attendanceResult.data ?? [],
+        year: Number(targetMonthYear.slice(0, 4)),
+        monthLabel: targetMonthLabel,
+        daysInMonth: targetDaysInMonth,
+        students: allActiveStudents,
+        attendanceRecords: allAttendanceRecords,
       })
       if (result.skipped) {
         toast.info('Google Drive sync is not configured.')
         return
       }
-      toast.success(`${monthLabel} Attendance synced to Google Drive`)
+
+      const morningCount = result.morningCount ?? 0
+      const eveningCount = result.eveningCount ?? 0
+      toast.success(
+        `${targetMonthLabel} Attendance synced to Drive (Morning: ${morningCount}, Evening: ${eveningCount})`,
+        typeof result.fileUrl === 'string' ? result.fileUrl : undefined,
+      )
     } catch (error) {
       toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Unable to sync attendance to Google Drive.',
+        getErrorMessage(error, 'Unable to sync attendance to Google Drive.'),
       )
     } finally {
       setIsSavingToDrive(false)
@@ -975,11 +1062,6 @@ function AttendancePage() {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [isWhatsAppModalOpen])
-
-  const monthLabel = new Date(`${monthYear}-01T00:00:00`).toLocaleDateString('en-IN', {
-    month: 'long',
-    year: 'numeric',
-  })
 
   return (
     <div className="w-full min-w-0 max-w-full space-y-5 pb-4">
@@ -1066,7 +1148,7 @@ function AttendancePage() {
           <button
             type="button"
             onClick={saveAttendanceToDrive}
-            disabled={loading || filteredStudents.length === 0 || isSavingToDrive}
+            disabled={loading || students.length === 0 || isSavingToDrive}
             className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-800 shadow-sm transition hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
           >
             {isSavingToDrive ? (

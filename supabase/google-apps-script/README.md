@@ -5,7 +5,7 @@ CSV report requests sent through the `save-google-drive` Supabase Edge Function.
 It creates or updates native Google spreadsheets in a `Young Scholars Reports`
 folder:
 
-- `Students Directory` → `Students Directory`
+- `Student Directory - Young Scholars` → `Students`
 - `Fees Register - YYYY` → one tab per month, such as `December 2026`
 - `Attendance Register - YYYY` → separate `December 2026 - Morning` and
   `December 2026 - Evening` tabs

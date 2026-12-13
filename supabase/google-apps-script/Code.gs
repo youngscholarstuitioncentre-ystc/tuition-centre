@@ -38,10 +38,15 @@ function saveStudents(request) {
     'standard',
     'father_name',
     'father_mobile',
-    'monthly_fee',
+    'additional_mobile',
     'is_active',
   ]
-  return saveRecords('Students Directory', 'Students Directory', headers, request.students)
+  return saveRecords(
+    'Student Directory - Young Scholars',
+    'Students',
+    headers,
+    request.students,
+  )
 }
 
 function saveFees(request) {

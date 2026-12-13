@@ -17,10 +17,11 @@ import { STANDARDS } from '../constants/standards.js'
 import { useToast } from '../context/ToastContext.jsx'
 import { useAuth } from '../context/useAuth.js'
 import { supabase } from '../lib/supabase.js'
+import { fetchAllRows, getErrorMessage } from '../lib/supabaseHelpers.js'
 import {
+  formatMonthLabel,
   isDriveSyncConfigured,
-  syncFeesToDrive,
-  syncStudentsToDrive,
+  syncStudentsAndFeesToDrive as syncStudentsAndFeesPayload,
 } from '../utils/driveSync.js'
 import {
   createCsvContent,
@@ -265,6 +266,7 @@ function StudentsFeesPage() {
   const [isSyncingStudents, setIsSyncingStudents] = useState(false)
   const addStudentInputRef = useRef(null)
   const studentFormErrors = hasSubmittedStudentForm ? validateStudentForm(studentForm) : {}
+  const selectedMonthLabel = formatMonthLabel(monthYear)
 
   useEffect(() => {
     draftFeesRef.current = draftFees
@@ -330,29 +332,35 @@ function StudentsFeesPage() {
       }
 
       try {
-        let studentsQuery = supabase
-          .from('students')
-          .select(STUDENT_SELECT_FIELDS)
-          .order('name', { ascending: true })
+        const [loadedStudents, loadedFees] = await Promise.all([
+          fetchAllRows((from, to) => {
+            let query = supabase
+              .from('students')
+              .select(STUDENT_SELECT_FIELDS)
+              .order('name', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to)
 
-        if (!showRemoved) {
-          studentsQuery = studentsQuery.eq('is_active', true)
-        }
-
-        const [studentResult, feeResult] = await Promise.all([
-          studentsQuery,
-          supabase
-            .from('fees')
-            .select('id, student_id, month_year, status, amount_paid, paid_date, updated_by')
-            .eq('month_year', monthYear),
+            if (!showRemoved) {
+              query = query.eq('is_active', true)
+            }
+            return query
+          }),
+          fetchAllRows((from, to) =>
+            supabase
+              .from('fees')
+              .select('id, student_id, month_year, status, amount_paid, paid_date, updated_by')
+              .eq('month_year', monthYear)
+              .order('student_id', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to),
+          ),
         ])
 
         if (!isCurrent) return
-        if (studentResult.error) throw studentResult.error
-        if (feeResult.error) throw feeResult.error
 
-        setStudents(studentResult.data ?? [])
-        setFees(feeResult.data ?? [])
+        setStudents(loadedStudents)
+        setFees(loadedFees)
         setDraftFees({})
       } catch (error) {
         if (!isCurrent) return
@@ -360,7 +368,7 @@ function StudentsFeesPage() {
         setFees([])
         setDraftFees({})
         setErrorMessage(
-          error instanceof Error ? error.message : 'Unable to load students and fees.',
+          getErrorMessage(error, 'Unable to load students and fees.'),
         )
       } finally {
         if (isCurrent) setLoading(false)
@@ -493,6 +501,7 @@ function StudentsFeesPage() {
       return
     }
 
+    const targetMonthYear = monthYear
     setStudentBusy(student.id, true)
     setStudentSaving(student.id, true)
     setErrorMessage('')
@@ -503,7 +512,7 @@ function StudentsFeesPage() {
         .upsert(
           {
             student_id: student.id,
-            month_year: monthYear,
+            month_year: targetMonthYear,
             status: values.status,
             amount_paid: amountPaid,
             paid_date: values.paid_date || null,
@@ -527,22 +536,24 @@ function StudentsFeesPage() {
       })
       toast.success(`${student.name}'s fee record saved.`)
       if (isDriveSyncConfigured()) {
-        const updatedFees = [
-          ...fees.filter((fee) => fee.student_id !== student.id),
-          data,
-        ]
-        void syncFeesToDrive({
-          year: Number(monthYear.slice(0, 4)),
-          monthLabel: selectedMonthLabel,
-          students,
-          feesRecords: updatedFees,
-        }).catch((error) => {
-          console.error('Background Google Drive fees sync failed:', error)
-        })
+        void Promise.all([
+          fetchAllStudents(),
+          fetchFeesForMonth(targetMonthYear),
+        ])
+          .then(([allStudents, monthFees]) =>
+            syncStudentsAndFeesPayload({
+              year: Number(targetMonthYear.slice(0, 4)),
+              monthLabel: formatMonthLabel(targetMonthYear),
+              students: allStudents,
+              feesRecords: monthFees,
+            }),
+          )
+          .catch((error) => {
+            console.error('Background Google Drive fees sync failed:', error)
+          })
       }
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Unable to save this fee record.'
+      const message = getErrorMessage(error, 'Unable to save this fee record.')
       setErrorMessage(message)
       toast.error(message)
     } finally {
@@ -556,24 +567,50 @@ function StudentsFeesPage() {
       throw new Error('Supabase is not configured. Check your .env file.')
     }
 
-    const { data, error } = await supabase
-      .from('students')
-      .select(STUDENT_SELECT_FIELDS)
-      .order('standard', { ascending: true })
-      .order('name', { ascending: true })
+    return fetchAllRows((from, to) =>
+      supabase
+        .from('students')
+        .select(STUDENT_SELECT_FIELDS)
+        .order('standard', { ascending: true })
+        .order('name', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+  }
 
-    if (error) throw error
-    return data ?? []
+  const fetchFeesForMonth = async (targetMonthYear) => {
+    if (!supabase) {
+      throw new Error('Supabase is not configured. Check your .env file.')
+    }
+
+    return fetchAllRows((from, to) =>
+      supabase
+        .from('fees')
+        .select('student_id, month_year, status, amount_paid, paid_date')
+        .eq('month_year', targetMonthYear)
+        .order('student_id', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
   }
 
   const syncUpdatedStudentsInBackground = async (savedMessage) => {
     try {
-      const allStudents = await fetchAllStudents()
+      const targetMonthYear = monthYearRef.current
+      const [allStudents, monthFees] = await Promise.all([
+        fetchAllStudents(),
+        fetchFeesForMonth(targetMonthYear),
+      ])
       setStudents(
         showRemoved ? allStudents : allStudents.filter((student) => student.is_active),
       )
 
-      const result = await syncStudentsToDrive(allStudents)
+      const result = await syncStudentsAndFeesPayload({
+        year: Number(targetMonthYear.slice(0, 4)),
+        monthLabel: formatMonthLabel(targetMonthYear),
+        students: allStudents,
+        feesRecords: monthFees,
+      })
       if (result.skipped) {
         toast.success(savedMessage)
         return
@@ -581,8 +618,7 @@ function StudentsFeesPage() {
 
       toast.success('Student saved and synced to Google Drive')
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Unable to sync students to Google Drive.'
+      const message = getErrorMessage(error, 'Unable to sync students to Google Drive.')
       toast.info(`Saved in database, but Google Drive sync failed: ${message}`)
     }
   }
@@ -676,32 +712,41 @@ function StudentsFeesPage() {
         throw new Error('Supabase is not configured. Check your .env file.')
       }
 
-      const [allStudents, feeResult] = await Promise.all([
-        fetchAllStudents(),
-        supabase
-          .from('fees')
-          .select('student_id, month_year, status, amount_paid, paid_date')
-          .eq('month_year', monthYear),
-      ])
-      if (feeResult.error) throw feeResult.error
+      const hasUnsavedEdits = students.some((student) => isDirty(student.id))
+      const targetMonthYear = monthYear
+      const targetMonthLabel = formatMonthLabel(targetMonthYear)
 
-      await syncStudentsToDrive(allStudents)
-      const feeSync = await syncFeesToDrive({
-        year: Number(monthYear.slice(0, 4)),
-        monthLabel: selectedMonthLabel,
+      const [allStudents, monthFees] = await Promise.all([
+        fetchAllStudents(),
+        fetchFeesForMonth(targetMonthYear),
+      ])
+
+      const result = await syncStudentsAndFeesPayload({
+        year: Number(targetMonthYear.slice(0, 4)),
+        monthLabel: targetMonthLabel,
         students: allStudents,
-        feesRecords: feeResult.data ?? [],
+        feesRecords: monthFees,
       })
-      if (feeSync.skipped) {
+      if (result.skipped) {
         toast.info('Google Drive sync is not configured.')
         return
       }
-      toast.success(`Students Directory and ${selectedMonthLabel} fees synced to Google Drive.`)
+
+      const studentsCount = result.studentsCount ?? 0
+      const feesCount = result.feesCount ?? 0
+      toast.success(
+        `Synced ${studentsCount} students & ${feesCount} ${targetMonthLabel} fee records to Drive`,
+        typeof result.fileUrl === 'string' ? result.fileUrl : undefined,
+      )
+      if (hasUnsavedEdits) {
+        toast.info('Unsaved fee edits were not included. Click Save on each edited row before syncing.')
+      }
     } catch (error) {
       toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Unable to sync Students Directory and fees to Google Drive.',
+        getErrorMessage(
+          error,
+          'Unable to sync Students Directory and fees to Google Drive.',
+        ),
       )
     } finally {
       setIsSyncingStudents(false)
@@ -765,13 +810,6 @@ function StudentsFeesPage() {
       else setPendingRestoreStudent(null)
     }
   }
-
-  const selectedMonthLabel = monthYear
-    ? new Date(`${monthYear}-01T00:00:00`).toLocaleDateString('en-IN', {
-        month: 'long',
-        year: 'numeric',
-      })
-    : ''
 
   const handleMonthChange = (nextMonth) => {
     if (!nextMonth) return
