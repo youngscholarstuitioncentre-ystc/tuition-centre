@@ -16,9 +16,12 @@ import Skeleton from '../components/Skeleton.jsx'
 import { STANDARDS } from '../constants/standards.js'
 import { useToast } from '../context/ToastContext.jsx'
 import { useAuth } from '../context/useAuth.js'
-import { saveCsvToGoogleDrive } from '../lib/saveCsvToGoogleDrive.js'
 import { supabase } from '../lib/supabase.js'
-import { isDriveSyncConfigured, syncStudentsToDrive } from '../utils/driveSync.js'
+import {
+  isDriveSyncConfigured,
+  syncFeesToDrive,
+  syncStudentsToDrive,
+} from '../utils/driveSync.js'
 import {
   createCsvContent,
   downloadCsvContent,
@@ -260,7 +263,6 @@ function StudentsFeesPage() {
   const [hasSubmittedStudentForm, setHasSubmittedStudentForm] = useState(false)
   const [isSavingStudent, setIsSavingStudent] = useState(false)
   const [isSyncingStudents, setIsSyncingStudents] = useState(false)
-  const [isSavingToDrive, setIsSavingToDrive] = useState(false)
   const addStudentInputRef = useRef(null)
   const studentFormErrors = hasSubmittedStudentForm ? validateStudentForm(studentForm) : {}
 
@@ -524,6 +526,20 @@ function StudentsFeesPage() {
         return nextDrafts
       })
       toast.success(`${student.name}'s fee record saved.`)
+      if (isDriveSyncConfigured()) {
+        const updatedFees = [
+          ...fees.filter((fee) => fee.student_id !== student.id),
+          data,
+        ]
+        void syncFeesToDrive({
+          year: Number(monthYear.slice(0, 4)),
+          monthLabel: selectedMonthLabel,
+          students,
+          feesRecords: updatedFees,
+        }).catch((error) => {
+          console.error('Background Google Drive fees sync failed:', error)
+        })
+      }
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unable to save this fee record.'
@@ -646,23 +662,46 @@ function StudentsFeesPage() {
     }
   }
 
-  const syncAllStudentsToDrive = async () => {
-    if (!canEdit || isSyncingStudents) return
+  const syncStudentsAndFeesToDrive = async () => {
+    if (isSyncingStudents) return
 
     setIsSyncingStudents(true)
     try {
-      const allStudents = await fetchAllStudents()
-      const result = await syncStudentsToDrive(allStudents)
-      if (result.skipped) {
+      if (!isDriveSyncConfigured()) {
         toast.info('Google Drive sync is not configured.')
         return
       }
-      toast.success(
-        `Synced ${result.count ?? allStudents.length} students to Google Drive.`,
-      )
+
+      if (!supabase) {
+        throw new Error('Supabase is not configured. Check your .env file.')
+      }
+
+      const [allStudents, feeResult] = await Promise.all([
+        fetchAllStudents(),
+        supabase
+          .from('fees')
+          .select('student_id, month_year, status, amount_paid, paid_date')
+          .eq('month_year', monthYear),
+      ])
+      if (feeResult.error) throw feeResult.error
+
+      await syncStudentsToDrive(allStudents)
+      const feeSync = await syncFeesToDrive({
+        year: Number(monthYear.slice(0, 4)),
+        monthLabel: selectedMonthLabel,
+        students: allStudents,
+        feesRecords: feeResult.data ?? [],
+      })
+      if (feeSync.skipped) {
+        toast.info('Google Drive sync is not configured.')
+        return
+      }
+      toast.success(`Students Directory and ${selectedMonthLabel} fees synced to Google Drive.`)
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : 'Unable to sync students to Google Drive.',
+        error instanceof Error
+          ? error.message
+          : 'Unable to sync Students Directory and fees to Google Drive.',
       )
     } finally {
       setIsSyncingStudents(false)
@@ -816,28 +855,6 @@ function StudentsFeesPage() {
     }
   }
 
-  const saveFeeRecordsToDrive = async () => {
-    if (isSavingToDrive) return
-    const report = buildFeeCsv()
-    if (!report) return
-
-    setIsSavingToDrive(true)
-    try {
-      await saveCsvToGoogleDrive({ monthYear, ...report })
-      toast.success(
-        report.hasUnsavedEdits
-          ? 'Fees report saved to Google Drive. Pending edits were not included.'
-          : `Fees report saved to Google Drive for ${selectedMonthLabel} (${report.standardLabel}).`,
-      )
-    } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : 'Unable to save the fees report to Google Drive.',
-      )
-    } finally {
-      setIsSavingToDrive(false)
-    }
-  }
-
   if (!canViewFees) {
     return (
       <section className="notebook-card w-full min-w-0 max-w-full rounded-2xl border-2 border-slate-800 bg-white p-6 shadow-[3px_3px_0_0_#1e293b] sm:p-8">
@@ -959,33 +976,18 @@ function StudentsFeesPage() {
             <Download aria-hidden="true" size={16} />
             Export Excel / CSV
           </button>
-          {canEdit && isDriveSyncConfigured() && (
-            <button
-              type="button"
-              onClick={() => void syncAllStudentsToDrive()}
-              disabled={isSyncingStudents}
-              className="inline-flex w-full min-w-0 max-w-full items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-700 shadow-sm transition hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:text-sm"
-            >
-              {isSyncingStudents ? (
-                <LoaderCircle aria-hidden="true" size={16} className="animate-spin" />
-              ) : (
-                <CloudUpload aria-hidden="true" size={16} />
-              )}
-              {isSyncingStudents ? 'Syncing…' : 'Sync to Drive'}
-            </button>
-          )}
           <button
             type="button"
-            onClick={saveFeeRecordsToDrive}
-            disabled={loading || filteredStudents.length === 0 || isSavingToDrive}
-            className="inline-flex w-full min-w-0 max-w-full items-center justify-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-800 shadow-sm transition hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:text-sm"
+            onClick={() => void syncStudentsAndFeesToDrive()}
+            disabled={loading || isSyncingStudents}
+            className="inline-flex w-full min-w-0 max-w-full items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-700 shadow-sm transition hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:text-sm"
           >
-            {isSavingToDrive ? (
+            {isSyncingStudents ? (
               <LoaderCircle aria-hidden="true" size={16} className="animate-spin" />
             ) : (
               <CloudUpload aria-hidden="true" size={16} />
             )}
-            {isSavingToDrive ? 'Saving…' : 'Save to Google Drive'}
+            {isSyncingStudents ? 'Syncing…' : 'Sync Students & Fees to Drive'}
           </button>
 
           {canEdit && (

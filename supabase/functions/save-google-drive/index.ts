@@ -81,29 +81,38 @@ Deno.serve(async (request: Request) => {
     })
   }
 
-  if (responseText) {
-    try {
-      const responseBody: unknown = JSON.parse(responseText)
-      if (
-        typeof responseBody === 'object' &&
-        responseBody !== null &&
-        'error' in responseBody &&
-        typeof responseBody.error === 'string'
-      ) {
-        return respond(502, { error: responseBody.error })
-      }
-      if (
-        typeof responseBody === 'object' &&
-        responseBody !== null &&
-        'saved' in responseBody &&
-        responseBody.saved === false
-      ) {
-        return respond(502, { error: 'Google Drive did not save the CSV.' })
-      }
-    } catch {
-      // Successful Apps Script responses may be plain text.
-    }
+  let responseBody: unknown
+  try {
+    responseBody = JSON.parse(responseText)
+  } catch {
+    return respond(502, { error: 'Google Drive returned an invalid save confirmation.' })
   }
 
-  return respond(200, { saved: true })
+  if (!isRecord(responseBody) || responseBody.saved !== true) {
+    const error =
+      isRecord(responseBody) && typeof responseBody.error === 'string'
+        ? responseBody.error
+        : 'Google Drive did not confirm that the spreadsheet was saved.'
+    return respond(502, { error })
+  }
+
+  if (typeof responseBody.fileUrl !== 'string') {
+    return respond(502, { error: 'Google Drive saved the report without returning its link.' })
+  }
+
+  let fileUrl: URL
+  try {
+    fileUrl = new URL(responseBody.fileUrl)
+  } catch {
+    return respond(502, { error: 'Google Drive returned an invalid spreadsheet link.' })
+  }
+
+  if (
+    fileUrl.origin !== 'https://docs.google.com' ||
+    !/^\/spreadsheets\/d\/[^/]+/.test(fileUrl.pathname)
+  ) {
+    return respond(502, { error: 'Google Drive returned an invalid spreadsheet link.' })
+  }
+
+  return respond(200, { saved: true, fileUrl: fileUrl.href })
 })

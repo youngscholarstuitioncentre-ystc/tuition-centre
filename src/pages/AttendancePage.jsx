@@ -28,8 +28,11 @@ import { getDailyQuote } from '../constants/dailyQuotes.js'
 import { STANDARDS } from '../constants/standards.js'
 import { useToast } from '../context/ToastContext.jsx'
 import { useAuth } from '../context/useAuth.js'
-import { saveCsvToGoogleDrive } from '../lib/saveCsvToGoogleDrive.js'
 import { supabase } from '../lib/supabase.js'
+import {
+  isDriveSyncConfigured,
+  syncBothSessionsAttendanceToDrive,
+} from '../utils/driveSync.js'
 import {
   createCsvContent,
   downloadCsvContent,
@@ -37,6 +40,7 @@ import {
 } from '../utils/exportCsv.js'
 
 const WEEKDAY_INITIALS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const NATURAL_STANDARDS = [...STANDARDS].reverse()
 const WHATSAPP_STORAGE_KEY = 'ystc_whatsapp_number'
 const BULK_ACTION_LABELS = {
   P: 'Mark All Present',
@@ -97,6 +101,64 @@ function summarizeAttendanceForStudents(students, attendance, date, session) {
   }
 }
 
+function toggleStandardSelection(selectedStandards, standard) {
+  if (standard === 'All') return []
+  if (selectedStandards.includes(standard)) {
+    return selectedStandards.filter((selectedStandard) => selectedStandard !== standard)
+  }
+  return [...selectedStandards, standard]
+}
+
+function formatAttendanceReport({ students, attendance, date, session, standards }) {
+  const classes = standards.map((standard) => {
+    const classStudents = students.filter((student) => student.standard === standard)
+    return {
+      standard,
+      students: classStudents,
+      summary: summarizeAttendanceForStudents(classStudents, attendance, date, session),
+    }
+  })
+  const statuses = [
+    ['Present', 'present'],
+    ['Absent', 'absent'],
+    ['Late', 'latecomers'],
+    ['Sunday', 'sundays'],
+    ['Holiday', 'holidays'],
+    ['Unmarked', 'unmarked'],
+  ]
+  const total = (key) =>
+    classes.reduce((count, item) => count + item.summary[key].length, 0)
+  const reportLines = [
+    '*Young Scholars Tuition Center*',
+    '*Daily Attendance Report*',
+    `Date: ${formatReportDate(date)}`,
+    `Session: ${session}`,
+    `Classes: ${standards.length ? standards.join(', ') : 'None'}`,
+  ]
+
+  for (const { standard, students: classStudents, summary } of classes) {
+    reportLines.push(
+      '',
+      `*📘 ${standard} Standard*`,
+      `Total Students: ${classStudents.length}`,
+      `Present: ${summary.present.length} | Absent: ${summary.absent.length} | Late: ${summary.latecomers.length} | Sunday: ${summary.sundays.length} | Holiday: ${summary.holidays.length} | Unmarked: ${summary.unmarked.length}`,
+    )
+    for (const [label, key] of statuses) {
+      const names = summary[key].map((student) => student.name).join(', ') || '—'
+      reportLines.push(`${label}: ${names}`)
+    }
+  }
+
+  reportLines.push(
+    '',
+    '*Overall Summary*',
+    `Total Students: ${classes.reduce((count, item) => count + item.students.length, 0)}`,
+    `Present: ${total('present')} | Absent: ${total('absent')} | Late: ${total('latecomers')} | Sunday: ${total('sundays')} | Holiday: ${total('holidays')} | Unmarked: ${total('unmarked')}`,
+  )
+
+  return reportLines.join('\n')
+}
+
 function readWhatsappNumber() {
   try {
     return window.localStorage.getItem(WHATSAPP_STORAGE_KEY) ?? ''
@@ -150,7 +212,7 @@ function AttendancePage() {
   const [monthYear, setMonthYear] = useState(getCurrentMonth)
   const [selectedDate, setSelectedDate] = useState(getToday)
   const [selectedSession, setSelectedSession] = useState('Morning')
-  const [standardFilter, setStandardFilter] = useState('All')
+  const [selectedStandards, setSelectedStandards] = useState([])
   const [searchText, setSearchText] = useState('')
   const [whatsappNumber, setWhatsappNumber] = useState(readWhatsappNumber)
   const [viewMode, setViewMode] = useState(() =>
@@ -167,6 +229,8 @@ function AttendancePage() {
   const [errorMessage, setErrorMessage] = useState('')
   const [isBulkConfirmOpen, setIsBulkConfirmOpen] = useState(false)
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false)
+  const [whatsappStandards, setWhatsappStandards] = useState([])
+  const [whatsappSession, setWhatsappSession] = useState(selectedSession)
   const pendingCellsRef = useRef(new Set())
   const bulkSavingRef = useRef(false)
   const attendanceScrollRef = useRef(null)
@@ -271,31 +335,20 @@ function AttendancePage() {
     const normalizedSearch = searchText.trim().toLocaleLowerCase()
     return students.filter((student) => {
       const matchesStandard =
-        standardFilter === 'All' || student.standard === standardFilter
+        selectedStandards.length === 0 || selectedStandards.includes(student.standard)
       const matchesName =
         !normalizedSearch || student.name.toLocaleLowerCase().includes(normalizedSearch)
       return matchesStandard && matchesName
     })
-  }, [students, standardFilter, searchText])
+  }, [students, selectedStandards, searchText])
 
   const reportStudents = useMemo(
     () =>
       students.filter(
         (student) =>
-          standardFilter === 'All' || student.standard === standardFilter,
+          selectedStandards.length === 0 || selectedStandards.includes(student.standard),
       ),
-    [students, standardFilter],
-  )
-
-  const reportSummariesBySession = useMemo(
-    () =>
-      Object.fromEntries(
-        ATTENDANCE_SESSIONS.map((session) => [
-          session,
-          summarizeAttendanceForStudents(reportStudents, attendance, selectedDate, session),
-        ]),
-      ),
-    [reportStudents, attendance, selectedDate],
+    [students, selectedStandards],
   )
 
   const quickMarkSummary = useMemo(() => {
@@ -394,66 +447,28 @@ function AttendancePage() {
     [filteredStudents, monthCountsByStudentAndSession, selectedSession],
   )
 
-  const whatsappMessages = useMemo(() => {
-    const className = standardFilter === 'All' ? 'All Standards' : standardFilter
-    const formatNames = (students) =>
-      students.length
-        ? students
-            .map((student, index) => `${index + 1}. ${student.name} (${student.standard})`)
-            .join('\n')
-        : 'None'
-    const formatCounts = (summary) => [
-      `Present: ${summary.present.length}`,
-      `Latecomer: ${summary.latecomers.length}`,
-      `Absent: ${summary.absent.length}`,
-      ...(summary.sundays.length ? [`Sunday: ${summary.sundays.length}`] : []),
-      ...(summary.holidays.length ? [`Holiday: ${summary.holidays.length}`] : []),
-      `Unmarked: ${summary.unmarked.length}`,
-    ].join(' | ')
-    return Object.fromEntries(
-      ATTENDANCE_SESSIONS.map((session) => {
-        const summary = reportSummariesBySession[session]
-        const allMarkedAsSundayOrHoliday =
-          reportStudents.length > 0 &&
-          summary.unmarked.length === 0 &&
-          summary.present.length === 0 &&
-          summary.absent.length === 0 &&
-          summary.latecomers.length === 0 &&
-          summary.sundays.length + summary.holidays.length === reportStudents.length
-        const notice = allMarkedAsSundayOrHoliday
-          ? `Notice: all ${session.toLowerCase()} students are marked as ${
-              summary.sundays.length && summary.holidays.length
-                ? 'Sunday / Holiday'
-                : summary.sundays.length
-                  ? 'Sunday'
-                  : 'Holiday'
-            }`
-          : ''
-        const message = [
-          '*Young Scholars Tuition Center*',
-          'Daily Attendance Report',
-          `Session: ${session}`,
-          `Date: ${formatReportDate(selectedDate)}`,
-          `Class: ${className}`,
-          `Total Students: ${reportStudents.length}`,
-          '',
-          formatCounts(summary),
-          ...(notice ? ['', notice] : []),
-          '',
-          `Absent Students (${session}):`,
-          formatNames(summary.absent),
-          ...(summary.latecomers.length
-            ? ['', `Latecomers (${session}):`, formatNames(summary.latecomers)]
-            : []),
-          '',
-          `Present Students (${session}):`,
-          formatNames(summary.present),
-        ].join('\n')
-
-        return [session, message]
+  const whatsappReportStandards = useMemo(
+    () => {
+      const activeStandards = new Set(students.map((student) => student.standard))
+      return NATURAL_STANDARDS.filter(
+        (standard) =>
+          activeStandards.has(standard) &&
+          (whatsappStandards.length === 0 || whatsappStandards.includes(standard)),
+      )
+    },
+    [students, whatsappStandards],
+  )
+  const whatsappMessage = useMemo(
+    () =>
+      formatAttendanceReport({
+        students,
+        attendance,
+        date: selectedDate,
+        session: whatsappSession,
+        standards: whatsappReportStandards,
       }),
-    )
-  }, [reportStudents, reportSummariesBySession, selectedDate, standardFilter])
+    [students, attendance, selectedDate, whatsappSession, whatsappReportStandards],
+  )
 
   const handleMonthChange = (nextMonth) => {
     if (!nextMonth) return
@@ -717,12 +732,18 @@ function AttendancePage() {
     }
   }
 
-  const openWhatsApp = (session) => {
+  const openWhatsApp = (message) => {
     const number = whatsappNumber.replace(/\D/g, '')
     const destination = number ? `https://wa.me/${number}` : 'https://wa.me/'
-    const url = `${destination}?text=${encodeURIComponent(whatsappMessages[session])}`
+    const url = `${destination}?text=${encodeURIComponent(message)}`
     window.open(url, '_blank', 'noopener,noreferrer')
     setIsWhatsAppModalOpen(false)
+  }
+
+  const openWhatsAppReport = () => {
+    setWhatsappStandards([...selectedStandards])
+    setWhatsappSession(selectedSession)
+    setIsWhatsAppModalOpen(true)
   }
 
   const buildAttendanceCsv = () => {
@@ -831,7 +852,9 @@ function AttendancePage() {
       combinedTotalCounts.totalH,
       '',
     ]
-    const standardLabel = standardFilter === 'All' ? 'All Standards' : standardFilter
+    const standardLabel = selectedStandards.length
+      ? selectedStandards.join('_')
+      : 'All_Standards'
 
     const filename =
       `Young_Scholars_Attendance_${monthYear}_Both_Sessions_${sanitizeFilenamePart(standardLabel)}.csv`
@@ -885,30 +908,59 @@ function AttendancePage() {
 
   const saveAttendanceToDrive = async () => {
     if (isSavingToDrive) return
-    const report = buildAttendanceCsv()
-    if (!report) return
 
     setIsSavingToDrive(true)
     try {
-      await saveCsvToGoogleDrive(report)
-      toast.success(
-        `Attendance report saved to Google Drive for ${monthLabel} (${report.standardLabel}).`,
-      )
+      if (!isDriveSyncConfigured()) {
+        toast.info('Google Drive sync is not configured.')
+        return
+      }
+      if (!supabase) {
+        throw new Error('Supabase is not configured. Check your .env file.')
+      }
+
+      const [studentResult, attendanceResult] = await Promise.all([
+        supabase
+          .from('students')
+          .select('id, name, standard, is_active')
+          .eq('is_active', true)
+          .order('name', { ascending: true }),
+        supabase
+          .from('attendance')
+          .select('student_id, attendance_date, session, status')
+          .gte('attendance_date', monthStart)
+          .lte('attendance_date', monthEnd),
+      ])
+      if (studentResult.error) throw studentResult.error
+      if (attendanceResult.error) throw attendanceResult.error
+
+      const result = await syncBothSessionsAttendanceToDrive({
+        year: Number(monthYear.slice(0, 4)),
+        monthLabel,
+        daysInMonth,
+        students: studentResult.data ?? [],
+        attendanceRecords: attendanceResult.data ?? [],
+      })
+      if (result.skipped) {
+        toast.info('Google Drive sync is not configured.')
+        return
+      }
+      toast.success(`${monthLabel} Attendance synced to Google Drive`)
     } catch (error) {
       toast.error(
         error instanceof Error
           ? error.message
-          : 'Unable to save the attendance report to Google Drive.',
+          : 'Unable to sync attendance to Google Drive.',
       )
     } finally {
       setIsSavingToDrive(false)
     }
   }
 
-  const copyReport = async (session) => {
+  const copyReport = async (message = whatsappMessage) => {
     try {
-      await navigator.clipboard.writeText(whatsappMessages[session])
-      toast.success(`${session} report copied to clipboard`)
+      await navigator.clipboard.writeText(message)
+      toast.success('Attendance report copied to clipboard')
     } catch (error) {
       showExactError(error, 'Unable to copy the report. Check your browser clipboard permissions.')
     }
@@ -984,7 +1036,7 @@ function AttendancePage() {
           </div>
           <button
             type="button"
-            onClick={() => setIsWhatsAppModalOpen(true)}
+            onClick={openWhatsAppReport}
             aria-label="Open WhatsApp report for Morning and Evening sessions"
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
           >
@@ -1022,7 +1074,7 @@ function AttendancePage() {
             ) : (
               <CloudUpload aria-hidden="true" size={16} />
             )}
-            {isSavingToDrive ? 'Saving…' : 'Save to Google Drive'}
+            {isSavingToDrive ? 'Syncing…' : 'Save to Google Drive'}
           </button>
         </div>
       </header>
@@ -1045,18 +1097,49 @@ function AttendancePage() {
             />
           </label>
           <div className="w-full min-w-0 max-w-full">
-            <span className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Standard
-            </span>
+            <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Standard
+              </span>
+              <span className="min-w-0 break-words text-xs text-slate-500">
+                {selectedStandards.length
+                  ? `Selected: ${[...selectedStandards]
+                      .sort(
+                        (first, second) =>
+                          NATURAL_STANDARDS.indexOf(first) -
+                          NATURAL_STANDARDS.indexOf(second),
+                      )
+                      .join(', ')}`
+                  : 'All Classes'}
+              </span>
+              {selectedStandards.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedStandards([])}
+                  className="rounded px-1 text-xs font-semibold text-indigo-600 underline underline-offset-2 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-indigo-600"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <div className="flex w-full min-w-0 max-w-full flex-wrap gap-1.5 pb-1 sm:gap-2">
-              {['All', ...STANDARDS].map((standard) => (
+              {['All', ...NATURAL_STANDARDS].map((standard) => (
                 <button
                   key={standard}
                   type="button"
-                  aria-pressed={standardFilter === standard}
-                  onClick={() => setStandardFilter(standard)}
+                  aria-pressed={
+                    standard === 'All'
+                      ? selectedStandards.length === 0
+                      : selectedStandards.includes(standard)
+                  }
+                  onClick={() =>
+                    setSelectedStandards((current) =>
+                      toggleStandardSelection(current, standard),
+                    )
+                  }
                   className={`notebook-filter-pill flex size-10 shrink-0 items-center justify-center rounded-full border-2 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
-                    standardFilter === standard
+                    (standard === 'All' && selectedStandards.length === 0) ||
+                    selectedStandards.includes(standard)
                       ? 'is-selected'
                       : ''
                   }`}
@@ -1284,7 +1367,7 @@ function AttendancePage() {
             <div className="px-5 py-14 text-center">
               <h4 className="font-semibold text-slate-900">No students found</h4>
               <p className="mt-1 text-sm text-slate-500">
-                {searchText || standardFilter !== 'All'
+                {searchText || selectedStandards.length > 0
                   ? 'Try changing your search or standard filter.'
                   : 'Add active students in Students & Fees to start taking attendance.'}
               </p>
@@ -1431,7 +1514,7 @@ function AttendancePage() {
             <div className="flex min-h-56 flex-col items-center justify-center px-5 text-center">
               <h4 className="font-semibold text-slate-900">No students found</h4>
               <p className="mt-1 max-w-sm text-sm leading-6 text-slate-500">
-                {searchText || standardFilter !== 'All'
+                {searchText || selectedStandards.length > 0
                   ? 'Try changing your search or standard filter.'
                   : 'Add active students in Students & Fees to start taking attendance.'}
               </p>
@@ -1659,7 +1742,7 @@ function AttendancePage() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="whatsapp-report-title"
-            className="modal-panel w-full min-w-0 max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-3xl border border-white/70 bg-white p-5 shadow-2xl shadow-slate-950/20 sm:max-w-3xl sm:p-7"
+            className="modal-panel w-full min-w-0 max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-3xl border border-white/70 bg-white p-4 shadow-2xl shadow-slate-950/20 sm:max-w-3xl sm:p-7"
           >
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -1668,10 +1751,10 @@ function AttendancePage() {
                 </span>
                 <div className="min-w-0">
                   <h2 id="whatsapp-report-title" className="text-lg font-bold text-slate-900">
-                    WhatsApp Daily Reports
+                    WhatsApp Attendance Report
                   </h2>
-                  <p className="mt-1 text-sm text-slate-500">
-                    Separate Morning and Evening messages · {formatReportDate(selectedDate)} · {standardFilter === 'All' ? 'All Standards' : standardFilter}
+                  <p className="mt-1 break-words text-sm text-slate-500">
+                    Choose classes and session · {formatReportDate(selectedDate)}
                   </p>
                 </div>
               </div>
@@ -1683,6 +1766,60 @@ function AttendancePage() {
               >
                 <X aria-hidden="true" size={19} />
               </button>
+            </div>
+            <div className="mt-5 space-y-4">
+              <div>
+                <p className="mb-2 text-sm font-semibold text-slate-700">Classes</p>
+                <div className="flex w-full min-w-0 flex-wrap gap-1.5 sm:gap-2">
+                  {['All', ...NATURAL_STANDARDS].map((standard) => {
+                    const isSelected =
+                      standard === 'All'
+                        ? whatsappStandards.length === 0
+                        : whatsappStandards.includes(standard)
+                    return (
+                      <button
+                        key={standard}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          setWhatsappStandards((current) =>
+                            toggleStandardSelection(current, standard),
+                          )
+                        }
+                        className={`notebook-filter-pill flex size-9 shrink-0 items-center justify-center rounded-full border-2 text-[10px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                          isSelected ? 'is-selected' : ''
+                        }`}
+                      >
+                        {standard}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              <div>
+                <p className="mb-2 text-sm font-semibold text-slate-700">Session</p>
+                <div
+                  role="group"
+                  aria-label="WhatsApp report session"
+                  className="flex w-full rounded-xl bg-slate-100 p-1 sm:w-auto"
+                >
+                  {ATTENDANCE_SESSIONS.map((session) => (
+                    <button
+                      key={session}
+                      type="button"
+                      aria-pressed={whatsappSession === session}
+                      onClick={() => setWhatsappSession(session)}
+                      className={`flex-1 rounded-lg px-4 py-2 text-sm font-semibold transition sm:flex-none ${
+                        whatsappSession === session
+                          ? 'bg-white text-indigo-700 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {session}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
             <label className="mt-5 block">
               <span className="mb-1.5 block text-sm font-semibold text-slate-700">
@@ -1707,40 +1844,61 @@ function AttendancePage() {
                 Include country code and number. Leave blank to choose a contact or group in WhatsApp.
               </span>
             </label>
-            <div className="mt-5 grid gap-4 md:grid-cols-2">
-              {ATTENDANCE_SESSIONS.map((session) => (
-                <section
-                  key={session}
-                  aria-label={`${session} WhatsApp report`}
-                  className="min-w-0 rounded-2xl border border-emerald-100 bg-emerald-50/70 p-4"
-                >
-                  <h3 className="mb-2 text-sm font-bold text-emerald-900">
-                    {session} Session Message
-                  </h3>
-                  <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-2xl rounded-tl-sm bg-white p-4 font-sans text-sm leading-6 text-slate-700 shadow-sm">
-                    {whatsappMessages[session]}
-                  </pre>
-                  <div className="mt-3 flex flex-col gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void copyReport(session)}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                    >
-                      <Clipboard aria-hidden="true" size={16} />
-                      Copy {session} Message
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openWhatsApp(session)}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
-                    >
-                      <MessageCircle aria-hidden="true" size={17} />
-                      Send {session} via WhatsApp
-                    </button>
-                  </div>
-                </section>
-              ))}
+            <div className="mt-5 min-w-0 rounded-2xl border border-emerald-100 bg-emerald-50/70 p-3 sm:p-4">
+              <h3 className="mb-2 text-sm font-bold text-emerald-900">Live report preview</h3>
+              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-2xl rounded-tl-sm bg-white p-3 font-sans text-xs leading-5 text-slate-700 shadow-sm sm:p-4 sm:text-sm sm:leading-6">
+                {whatsappMessage}
+              </pre>
             </div>
+            <div className="mt-4 grid min-w-0 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => openWhatsApp(whatsappMessage)}
+                disabled={whatsappReportStandards.length === 0}
+                className="inline-flex min-w-0 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <MessageCircle aria-hidden="true" size={17} />
+                Send Combined on WhatsApp
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyReport()}
+                className="inline-flex min-w-0 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                <Clipboard aria-hidden="true" size={16} />
+                Copy Report
+              </button>
+            </div>
+            {whatsappReportStandards.length >= 2 && (
+              <div className="mt-4 min-w-0 rounded-2xl border border-slate-200 p-3">
+                <p className="mb-2 text-xs font-semibold text-slate-600">
+                  Send Individually by Class
+                </p>
+                <div className="flex min-w-0 flex-wrap gap-2">
+                  {whatsappReportStandards.map((standard) => (
+                    <button
+                      key={standard}
+                      type="button"
+                      onClick={() =>
+                        openWhatsApp(
+                          formatAttendanceReport({
+                            students,
+                            attendance,
+                            date: selectedDate,
+                            session: whatsappSession,
+                            standards: [standard],
+                          }),
+                        )
+                      }
+                      className="inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
+                    >
+                      <MessageCircle aria-hidden="true" size={14} />
+                      WhatsApp {standard}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         </div>
       )}

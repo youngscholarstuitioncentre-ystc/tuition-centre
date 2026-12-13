@@ -47,9 +47,9 @@ export function ToastProvider({ children }) {
   }, [])
 
   const addToast = useCallback(
-    (type, message) => {
+    (type, message, href) => {
       const id = ++nextId.current
-      setToasts((currentToasts) => [...currentToasts, { id, type, message }])
+      setToasts((currentToasts) => [...currentToasts, { id, type, message, href }])
       timers.current.set(id, window.setTimeout(() => dismiss(id), 3500))
     },
     [dismiss],
@@ -57,7 +57,7 @@ export function ToastProvider({ children }) {
 
   const toast = useMemo(
     () => ({
-      success: (message) => addToast('success', message),
+      success: (message, href) => addToast('success', message, href),
       error: (message) => addToast('error', message),
       info: (message) => addToast('info', message),
     }),
@@ -72,7 +72,7 @@ export function ToastProvider({ children }) {
         aria-live="polite"
         className="pointer-events-none fixed left-1/2 top-4 z-[100] flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col gap-2 md:left-auto md:right-5 md:top-auto md:bottom-5 md:translate-x-0"
       >
-        {toasts.map(({ id, type, message }) => {
+        {toasts.map(({ id, type, message, href }) => {
           const style = toastStyles[type]
           const Icon = style.icon
 
@@ -88,6 +88,16 @@ export function ToastProvider({ children }) {
               <p className="min-w-0 flex-1 break-words text-sm font-medium leading-5 text-slate-700">
                 {message}
               </p>
+              {href && (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="shrink-0 rounded-lg px-2 py-1 text-sm font-semibold text-indigo-700 underline decoration-indigo-300 underline-offset-2 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-indigo-600"
+                >
+                  Open in Drive
+                </a>
+              )}
               <button
                 type="button"
                 onClick={() => dismiss(id)}

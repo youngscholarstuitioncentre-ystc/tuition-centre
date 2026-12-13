@@ -25,6 +25,9 @@ export async function saveCsvToGoogleDrive({ monthYear, filename, csvContent }) 
   if (data?.saved !== true) {
     throw new Error(data?.error || 'Google Drive did not confirm the save.')
   }
+  if (typeof data.fileUrl !== 'string') {
+    throw new Error('Google Drive saved the report without returning its link.')
+  }
 
   return data
 }
